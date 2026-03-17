@@ -74,6 +74,16 @@ body {
   background: rgba(255, 255, 255, 0.15);
 }
 
+/* Narration waveform bars */
+@keyframes narration-wave {
+  0%, 100% { height: 3px; }
+  50% { height: 12px; }
+}
+
+.narration-bar {
+  animation: narration-wave 0.8s ease-in-out infinite;
+}
+
 /* Line clamp utility */
 .line-clamp-2 {
   display: -webkit-box;

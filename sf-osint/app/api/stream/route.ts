@@ -19,6 +19,7 @@ export async function GET() {
         hypotheses: store.getActiveHypotheses(),
         transcripts: store.getRecentTranscripts(),
         feedStatus: store.feedStatus,
+        bolos: Array.from(store.bolos.values()),
       };
       controller.enqueue(
         encoder.encode(`event: init\ndata: ${JSON.stringify(initData)}\n\n`)

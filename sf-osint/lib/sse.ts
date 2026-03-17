@@ -33,4 +33,9 @@ class SSEBroker {
   }
 }
 
-export const sseBroker = new SSEBroker();
+// Singleton — persist across Next.js hot reloads
+const globalForSSE = globalThis as unknown as { __sseBroker?: SSEBroker };
+if (!globalForSSE.__sseBroker) {
+  globalForSSE.__sseBroker = new SSEBroker();
+}
+export const sseBroker = globalForSSE.__sseBroker;

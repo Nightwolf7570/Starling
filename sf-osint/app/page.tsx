@@ -7,16 +7,21 @@ import ScannerFeed from "@/components/ScannerFeed";
 import SitrepPanel from "@/components/SitrepPanel";
 import StatusBar from "@/components/StatusBar";
 import HudOverlay from "@/components/HudOverlay";
-import SearchBar from "@/components/SearchBar";
+import CommandBar from "@/components/CommandBar";
+import IncidentDetail from "@/components/IncidentDetail";
 import TimeScrubber from "@/components/TimeScrubber";
 import BoundingBoxControl from "@/components/BoundingBox";
-import type { BBox } from "@/components/CesiumMap";
-import { Hypothesis, ScannerTranscript, FeedStatus, CameraInfo, RoadSegment, IncidentType } from "@/lib/types";
+import type { BBox, TrafficFlow } from "@/components/CesiumMap";
+import TrafficFlowOverlay from "@/components/TrafficFlowOverlay";
+import { Hypothesis, ScannerTranscript, FeedStatus, RoadSegment, IncidentType, Bolo } from "@/lib/types";
+import NarrationPanel from "@/components/NarrationPanel";
+import BoloPanel from "@/components/BoloPanel";
+import FeatureToggles from "@/components/FeatureToggles";
 import { Zap } from "lucide-react";
 
 const CesiumMap = dynamic(() => import("@/components/CesiumMap"), { ssr: false });
 
-type RightTab = "sitrep" | "hypotheses" | "feeds";
+type RightTab = "sitrep" | "hypotheses" | "feeds" | "bolos";
 
 const FILTER_TYPES: { label: string; value: IncidentType | "all" }[] = [
   { label: "All", value: "all" },
@@ -33,7 +38,6 @@ const FILTER_TYPES: { label: string; value: IncidentType | "all" }[] = [
 export default function Home() {
   const [hypotheses, setHypotheses] = useState<Hypothesis[]>([]);
   const [transcripts, setTranscripts] = useState<ScannerTranscript[]>([]);
-  const [cameras, setCameras] = useState<CameraInfo[]>([]);
   const [roads, setRoads] = useState<RoadSegment[]>([]);
   const [feedStatus, setFeedStatus] = useState<FeedStatus>({
     cameras: { active: 0, total: 0 },
@@ -48,6 +52,11 @@ export default function Home() {
   const [bboxDrawing, setBboxDrawing] = useState(false);
   const [activeTab, setActiveTab] = useState<RightTab>("hypotheses");
   const [typeFilter, setTypeFilter] = useState<IncidentType | "all">("all");
+  const [trafficFlow, setTrafficFlow] = useState<TrafficFlow | null>(null);
+  const [detailHypothesis, setDetailHypothesis] = useState<Hypothesis | null>(null);
+  const [highlightedIds, setHighlightedIds] = useState<string[]>([]);
+  const [narration, setNarration] = useState<{ text: string; audio: string | null; timestamp: string } | null>(null);
+  const [bolos, setBolos] = useState<Bolo[]>([]);
 
   // SSE connection
   useEffect(() => {
@@ -57,14 +66,15 @@ export default function Home() {
       setHypotheses(data.hypotheses || []);
       setTranscripts(data.transcripts || []);
       setFeedStatus(data.feedStatus);
+      if (data.bolos) setBolos(data.bolos);
     });
     es.addEventListener("hypothesis:new", (e) => {
       const hyp = JSON.parse(e.data);
-      setHypotheses((prev) => [...prev.filter((h) => h.id !== hyp.id), hyp].sort((a, b) => b.confidence - a.confidence));
+      setHypotheses((prev) => [hyp, ...prev.filter((h) => h.id !== hyp.id)]);
     });
     es.addEventListener("hypothesis:update", (e) => {
       const hyp = JSON.parse(e.data);
-      setHypotheses((prev) => prev.map((h) => (h.id === hyp.id ? hyp : h)).sort((a, b) => b.confidence - a.confidence));
+      setHypotheses((prev) => prev.map((h) => (h.id === hyp.id ? hyp : h)));
     });
     es.addEventListener("hypothesis:cleared", (e) => {
       const hyp = JSON.parse(e.data);
@@ -74,35 +84,98 @@ export default function Home() {
       const t = JSON.parse(e.data);
       setTranscripts((prev) => [...prev.slice(-19), t]);
     });
+    es.addEventListener("narration", (e) => {
+      const data = JSON.parse(e.data);
+      setNarration(data);
+    });
+    es.addEventListener("bolo:new", (e) => {
+      const bolo = JSON.parse(e.data);
+      setBolos((prev) => [bolo, ...prev.filter((b) => b.id !== bolo.id)]);
+    });
+    es.addEventListener("bolo:sighting", (e) => {
+      const { bolo } = JSON.parse(e.data);
+      setBolos((prev) => prev.map((b) => (b.id === bolo.id ? bolo : b)));
+    });
+    es.addEventListener("bolo:cleared", (e) => {
+      const bolo = JSON.parse(e.data);
+      setBolos((prev) => prev.map((b) => (b.id === bolo.id ? bolo : b)));
+    });
     return () => es.close();
   }, []);
 
+  // Poll BOLOs to catch sightings (SSE backup)
   useEffect(() => {
-    const fetchData = async () => {
+    const fetchBolos = async () => {
       try {
-        const [camRes, roadRes] = await Promise.all([fetch("/api/cameras"), fetch("/api/traffic")]);
-        setCameras((await camRes.json()).cameras || []);
-        setRoads((await roadRes.json()).roads || []);
+        const res = await fetch("/api/bolo");
+        const data = await res.json();
+        if (data.bolos) setBolos(data.bolos);
       } catch {}
     };
-    fetchData();
-    const iv = setInterval(fetchData, 15000);
+    const iv = setInterval(fetchBolos, 10000);
     return () => clearInterval(iv);
   }, []);
+
+  // Compute a viewport bbox from camera position + altitude for road fetching
+  const viewportBbox = useMemo(() => {
+    if (bbox) return bbox;
+    const degPerMeter = 1 / 111320;
+    const spread = cameraPos.alt * degPerMeter * 1.2;
+    const clampedSpread = Math.min(spread, 0.05);
+    return {
+      south: cameraPos.lat - clampedSpread,
+      north: cameraPos.lat + clampedSpread,
+      west: cameraPos.lng - clampedSpread,
+      east: cameraPos.lng + clampedSpread,
+    };
+  }, [bbox, cameraPos.lat, cameraPos.lng, cameraPos.alt]);
+
+  const [debouncedViewport, setDebouncedViewport] = useState(viewportBbox);
+  useEffect(() => {
+    const timer = setTimeout(() => setDebouncedViewport(viewportBbox), 800);
+    return () => clearTimeout(timer);
+  }, [viewportBbox]);
+
+  useEffect(() => {
+    let cancelled = false;
+    const vp = debouncedViewport;
+    const param = `${vp.south.toFixed(4)},${vp.west.toFixed(4)},${vp.north.toFixed(4)},${vp.east.toFixed(4)}`;
+    const fetchRoads = async () => {
+      try {
+        const res = await fetch(`/api/traffic?bbox=${encodeURIComponent(param)}`);
+        const data = await res.json();
+        if (!cancelled && data.roads?.length > 0) {
+          setRoads(data.roads);
+        }
+      } catch {}
+    };
+    fetchRoads();
+    return () => { cancelled = true; };
+  }, [debouncedViewport]);
 
   useEffect(() => {
     const poll = async () => {
       try {
         const data = await (await fetch("/api/incidents")).json();
         setFeedStatus(data.feedStatus);
-        if (data.hypotheses?.length > 0) setHypotheses(data.hypotheses);
+        if (data.hypotheses?.length > 0) {
+          const serverHyps: Hypothesis[] = data.hypotheses;
+          setHypotheses((prev) => {
+            const existingIds = new Set(prev.map((h) => h.id));
+            const serverIds = new Set(serverHyps.map((h) => h.id));
+            const newOnes = serverHyps.filter((h) => !existingIds.has(h.id));
+            const updated = prev
+              .filter((h) => serverIds.has(h.id))
+              .map((h) => serverHyps.find((s) => s.id === h.id) || h);
+            return [...newOnes, ...updated];
+          });
+        }
       } catch {}
     };
     const iv = setInterval(poll, 10000);
     return () => clearInterval(iv);
   }, []);
 
-  // Filter by bounding box and type
   const filteredHypotheses = useMemo(() => {
     let filtered = hypotheses;
     if (bbox) {
@@ -125,9 +198,15 @@ export default function Home() {
     setBboxDrawing(false);
   }, []);
 
+  const handleTrafficFlow = useCallback((flow: TrafficFlow | null) => {
+    setTrafficFlow(flow);
+  }, []);
+
+  const activeBoloCount = bolos.filter((b) => b.status !== "cleared").length;
   const TABS: { key: RightTab; label: string }[] = [
     { key: "sitrep", label: "SITREP" },
     { key: "hypotheses", label: "QUEUE" },
+    { key: "bolos", label: activeBoloCount > 0 ? "BOLO (" + activeBoloCount + ")" : "BOLO" },
     { key: "feeds", label: "FEEDS" },
   ];
 
@@ -141,6 +220,7 @@ export default function Home() {
           </h1>
         </div>
         <div className="flex items-center gap-3">
+          <FeatureToggles />
           <BoundingBoxControl
             bbox={bbox}
             drawing={bboxDrawing}
@@ -168,7 +248,7 @@ export default function Home() {
         <div className="flex-1 relative">
           <CesiumMap
             hypotheses={filteredHypotheses}
-            cameras={cameras}
+            cameras={[]}
             roads={roads}
             selectedHypothesis={selectedHypothesis}
             onSelectHypothesis={setSelectedHypothesis}
@@ -177,7 +257,10 @@ export default function Home() {
             bboxDrawing={bboxDrawing}
             bbox={bbox}
             onBBoxDrawn={handleBBoxDrawn}
+            onTrafficFlow={handleTrafficFlow}
+            onSelectCamera={() => {}}
           />
+          {bbox && trafficFlow && <TrafficFlowOverlay flow={trafficFlow} />}
           <HudOverlay
             cameraLat={cameraPos.lat}
             cameraLng={cameraPos.lng}
@@ -186,8 +269,22 @@ export default function Home() {
             activeCount={filteredHypotheses.length}
           />
           <div className="absolute bottom-6 left-1/2 -translate-x-1/2 z-30">
-            <SearchBar onFlyTo={(lat, lng) => setFlyToTarget({ lat, lng })} />
+            <CommandBar
+              onFlyTo={(lat, lng) => setFlyToTarget({ lat, lng })}
+              onHighlight={(ids) => {
+                setHighlightedIds(ids);
+                if (ids.length === 1) setSelectedHypothesis(ids[0]);
+              }}
+              onFilterType={(type) => {
+                if (type) setTypeFilter(type as IncidentType);
+              }}
+              onBoloCreated={(bolo) => {
+                setBolos((prev) => [bolo, ...prev.filter((b) => b.id !== bolo.id)]);
+                setActiveTab("bolos");
+              }}
+            />
           </div>
+          <NarrationPanel narration={narration} />
         </div>
 
         {/* Right rail with tabs */}
@@ -235,7 +332,30 @@ export default function Home() {
               <HypothesisPanel
                 hypotheses={filteredHypotheses}
                 selectedId={selectedHypothesis}
-                onSelect={setSelectedHypothesis}
+                onSelect={(id) => {
+                  if (id === selectedHypothesis && id) {
+                    const hyp = filteredHypotheses.find((h) => h.id === id);
+                    if (hyp) setDetailHypothesis(hyp);
+                  } else {
+                    setSelectedHypothesis(id);
+                  }
+                }}
+                onOpenCamera={() => {}}
+                onOpenDetail={(hyp) => setDetailHypothesis(hyp)}
+              />
+            )}
+            {activeTab === "bolos" && (
+              <BoloPanel
+                bolos={bolos}
+                onFlyTo={(lat, lng) => setFlyToTarget({ lat, lng })}
+                onOpenCamera={() => {}}
+                onClear={async (id) => {
+                  await fetch("/api/bolo", {
+                    method: "DELETE",
+                    headers: { "Content-Type": "application/json" },
+                    body: JSON.stringify({ id }),
+                  });
+                }}
               />
             )}
             {activeTab === "feeds" && <ScannerFeed transcripts={transcripts} />}
@@ -246,6 +366,16 @@ export default function Home() {
       <div className="z-30 relative">
         <StatusBar status={feedStatus} />
       </div>
+
+      {/* Incident Detail Overlay */}
+      {detailHypothesis && (
+        <IncidentDetail
+          hypothesis={detailHypothesis}
+          onClose={() => setDetailHypothesis(null)}
+          onOpenCamera={() => {}}
+          onFlyTo={(lat, lng) => setFlyToTarget({ lat, lng })}
+        />
+      )}
     </div>
   );
 }

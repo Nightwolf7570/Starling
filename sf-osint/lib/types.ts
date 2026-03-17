@@ -54,6 +54,7 @@ export interface CameraInfo {
   lat: number;
   lng: number;
   imageUrl: string;
+  streamUrl?: string;
   lastAnalysis?: CameraAnalysis;
   lastFetched?: string;
 }
@@ -101,4 +102,32 @@ export interface FeedStatus {
   fiveEleven: "ok" | "error" | "throttled";
   scanner: "live" | "offline" | "replay";
   activeHypotheses: number;
+}
+
+export interface Bolo {
+  id: string;
+  description: string;
+  color?: string;
+  make?: string;
+  model?: string;
+  plate?: string;
+  direction?: string;
+  lastKnownLocation?: string;
+  status: "active" | "sighted" | "cleared";
+  createdAt: string;
+  sightings: BoloSighting[];
+}
+
+export interface BoloSighting {
+  id: string;
+  boloId: string;
+  source: "camera" | "scanner";
+  sourceId: string;
+  location: string;
+  lat: number;
+  lng: number;
+  timestamp: string;
+  confidence: number;
+  details: string;
+  proofImageUrl?: string;
 }

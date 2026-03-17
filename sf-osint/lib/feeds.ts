@@ -17,6 +17,7 @@ function mapEventType(type: string): IncidentType {
 export async function poll511() {
   const apiKey = process.env.FIVE11_API_KEY;
   if (!apiKey) {
+    console.log("[511] No FIVE11_API_KEY set — skipping");
     store.feedStatus.fiveEleven = "error";
     return;
   }
@@ -26,6 +27,7 @@ export async function poll511() {
     const res = await fetch(url, { signal: AbortSignal.timeout(15000) });
 
     if (!res.ok) {
+      console.log(`[511] HTTP ${res.status} — ${res.status === 429 ? "rate limited" : "error"}`);
       store.feedStatus.fiveEleven = res.status === 429 ? "throttled" : "error";
       return;
     }
@@ -74,9 +76,10 @@ export async function poll511() {
       if (count >= 30) break;
     }
 
+    console.log(`[511] Ingested ${count} events from ${events.length} total`);
     store.feedStatus.fiveEleven = "ok";
   } catch (e) {
-    console.error("511 poll error:", e);
+    console.error("[511] Poll error:", e);
     store.feedStatus.fiveEleven = "error";
   }
 }
@@ -85,8 +88,8 @@ export async function pollDataSF() {
   const token = process.env.DATASF_APP_TOKEN;
   const baseUrl = "https://data.sfgov.org/resource/gnap-fj3t.json";
   const params = new URLSearchParams({
-    $limit: "50",
-    $order: "call_date_time DESC",
+    $limit: "200",
+    $order: "received_datetime DESC",
     ...(token ? { $$app_token: token } : {}),
   });
 
@@ -106,22 +109,23 @@ export async function pollDataSF() {
       const lat = coords[1];
       if (lat < 37.7 || lat > 37.82 || lng < -122.52 || lng > -122.35) continue;
 
-      const type = mapEventType(call.call_type_final_desc || call.call_type || "");
-      const description = call.call_type_final_desc || call.call_type || "Dispatch Call";
-      const locationLabel = call.intersection_name || call.address || "San Francisco";
+      const type = mapEventType(call.call_type_final_desc || call.call_type_original_desc || "");
+      const description = call.call_type_final_desc || call.call_type_original_desc || "Dispatch Call";
+      const locationLabel = call.intersection_name || "San Francisco";
 
       const evidence: Evidence = {
         source: "dispatch",
         sourceId: `dsf_${call.cad_number || Date.now()}`,
-        timestamp: call.call_date_time || new Date().toISOString(),
+        timestamp: call.received_datetime || new Date().toISOString(),
         weight: 0.85,
-        rawData: { callType: call.call_type_final_desc, priority: call.priority },
+        rawData: { callType: call.call_type_final_desc, priority: call.priority_final },
         summary: description,
       };
 
       addEvidence(type, lat, lng, locationLabel, description, evidence);
     }
+    console.log(`[DataSF] Ingested dispatch calls`);
   } catch (e) {
-    console.error("DataSF poll error:", e);
+    console.error("[DataSF] Poll error:", e);
   }
 }

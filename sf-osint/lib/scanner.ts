@@ -3,74 +3,228 @@ import { geocodeLocation } from "./geocoder";
 import { addEvidence } from "./hypothesis";
 import { store } from "./store";
 import { sseBroker } from "./sse";
-import { Evidence } from "./types";
+import { Evidence, ScannerTranscript, BoloSighting } from "./types";
+import { startAudioStream, SF_FEEDS, AudioChunk } from "./openmhz";
 
-// Pre-recorded scanner audio simulation for demo
-// In production, this would capture from OpenMHz streams
-const SIMULATED_TRANSCRIPTS = [
-  { text: "Unit 3-Adam responding to a 10-50 at Market and 5th, vehicle collision, one lane blocked", incidents: [{ type: "accident" as const, location: "Market and 5th", description: "Vehicle collision, one lane blocked" }] },
-  { text: "Engine 13, structure fire reported at 450 Hayes Street, smoke visible from street", incidents: [{ type: "fire" as const, location: "Hayes Street", description: "Structure fire, smoke visible" }] },
-  { text: "All units, traffic backup on US-101 northbound near Cesar Chavez, debris in roadway", incidents: [{ type: "hazard" as const, location: "US-101 Cesar Chavez", description: "Debris in roadway causing backup" }] },
-  { text: "3-Baker-12, 10-52, ambulance needed at Civic Center BART, person down on platform", incidents: [{ type: "medical" as const, location: "Civic Center", description: "Medical emergency, person down" }] },
-  { text: "Heavy congestion on Van Ness approaching Lombard, signal out at intersection", incidents: [{ type: "congestion" as const, location: "Van Ness and Lombard", description: "Signal malfunction causing congestion" }] },
-  { text: "Unit 4-Charlie, 10-31 in progress at Mission and 16th, suspect fleeing northbound", incidents: [{ type: "police" as const, location: "Mission and 16th", description: "Crime in progress" }] },
-  { text: "Copy dispatch, road closure on Embarcadero between Howard and Folsom for emergency water main repair", incidents: [{ type: "road_closure" as const, location: "Embarcadero", description: "Emergency water main repair, road closed" }] },
-  { text: "No incidents reported at this time, all units normal patrol", incidents: [] },
-];
+// ── Configuration ──
+const DEFAULT_FEEDS = Object.values(SF_FEEDS).map(f => f.id).join(",");
+const FEED_IDS = (process.env.SCANNER_FEED_IDS || DEFAULT_FEEDS).split(",").map(s => s.trim()).filter(Boolean);
+const CHUNK_SECS = parseInt(process.env.SCANNER_CHUNK_SECS || "30", 10);
 
-let simIndex = 0;
-let scannerInterval: ReturnType<typeof setInterval> | null = null;
+let scannerStopFns: (() => void)[] = [];
+let isProcessing = false;
+let chunkQueue: AudioChunk[] = [];
 
-async function processTranscript(text: string, incidents: typeof SIMULATED_TRANSCRIPTS[0]["incidents"]) {
-  const transcript = {
-    id: `scan_${Date.now()}`,
-    text,
-    incidents,
-    timestamp: new Date().toISOString(),
-  };
+// ── Process transcript (shared by live and fallback) ──
 
+async function processTranscript(transcript: ScannerTranscript) {
+  // Store and broadcast
   store.transcripts.push(transcript);
   if (store.transcripts.length > 100) store.transcripts.shift();
   sseBroker.broadcast("scanner:transcript", transcript);
 
-  for (const incident of incidents) {
-    if (!incident.location) continue;
+  let alertsCreated = 0;
+
+  // Geocode and create evidence for each incident
+  for (const incident of transcript.incidents) {
+    if (!incident.location) {
+      console.log(`[Scanner] Skipping incident without location: "${incident.description}"`);
+      continue;
+    }
     const coords = await geocodeLocation(incident.location);
-    if (!coords) continue;
+    if (!coords) {
+      console.log(`[Scanner] Geocode failed for "${incident.location}" — skipping`);
+      continue;
+    }
 
     const evidence: Evidence = {
       source: "scanner",
       sourceId: transcript.id,
       timestamp: transcript.timestamp,
       weight: 0.7,
-      rawData: { text, location: incident.location },
+      rawData: { text: transcript.text, location: incident.location },
       summary: incident.description,
     };
 
-    addEvidence(incident.type, coords.lat, coords.lng, incident.location, incident.description, evidence);
+    addEvidence(
+      incident.type,
+      coords.lat,
+      coords.lng,
+      incident.location,
+      incident.description,
+      evidence
+    );
+    alertsCreated++;
+  }
+
+  // ── Check transcript text against active BOLOs ──
+  const activeBolos = store.getActiveBolos();
+  if (activeBolos.length > 0 && transcript.text) {
+    const textLower = transcript.text.toLowerCase();
+
+    for (const bolo of activeBolos) {
+      let matchScore = 0;
+      const matchDetails: string[] = [];
+
+      // Check plate (strongest signal)
+      if (bolo.plate && textLower.includes(bolo.plate.toLowerCase())) {
+        matchScore += 0.6;
+        matchDetails.push(`plate "${bolo.plate}"`);
+      }
+      // Check color
+      if (bolo.color && textLower.includes(bolo.color.toLowerCase())) {
+        matchScore += 0.2;
+        matchDetails.push(bolo.color);
+      }
+      // Check make
+      if (bolo.make && textLower.includes(bolo.make.toLowerCase())) {
+        matchScore += 0.2;
+        matchDetails.push(bolo.make);
+      }
+      // Check model
+      if (bolo.model && textLower.includes(bolo.model.toLowerCase())) {
+        matchScore += 0.15;
+        matchDetails.push(bolo.model);
+      }
+      // Check description keywords (weaker signal)
+      if (matchScore === 0) {
+        const descWords = bolo.description.toLowerCase().split(/\s+/).filter(w => w.length > 3);
+        const hits = descWords.filter(w => textLower.includes(w));
+        if (hits.length >= 2) {
+          matchScore += 0.15 * Math.min(hits.length, 3);
+          matchDetails.push(`keywords: ${hits.join(", ")}`);
+        }
+      }
+
+      if (matchScore >= 0.3) {
+        // Find best location from transcript incidents
+        let sightingLat = 37.7749;
+        let sightingLng = -122.4194;
+        let sightingLocation = "Unknown (radio mention)";
+
+        for (const inc of transcript.incidents) {
+          if (inc.location) {
+            const coords = await geocodeLocation(inc.location);
+            if (coords) {
+              sightingLat = coords.lat;
+              sightingLng = coords.lng;
+              sightingLocation = inc.location;
+              break;
+            }
+          }
+        }
+
+        const sighting: BoloSighting = {
+          id: "sight_" + Date.now() + "_" + Math.random().toString(36).slice(2, 6),
+          boloId: bolo.id,
+          source: "scanner",
+          sourceId: transcript.id,
+          location: sightingLocation,
+          lat: sightingLat,
+          lng: sightingLng,
+          timestamp: new Date().toISOString(),
+          confidence: Math.min(matchScore, 1.0),
+          details: `Scanner radio mention matching ${matchDetails.join(", ")}`,
+        };
+
+        bolo.sightings.push(sighting);
+        bolo.status = "sighted";
+        bolo.lastKnownLocation = sightingLocation;
+        store.bolos.set(bolo.id, bolo);
+        sseBroker.broadcast("bolo:sighting", { bolo, sighting });
+        console.log(`[BOLO] Scanner sighting! "${bolo.description}" — matched: ${matchDetails.join(", ")} (confidence: ${matchScore.toFixed(2)})`);
+      }
+    }
+  }
+
+  console.log(
+    `[Scanner] "${transcript.text.slice(0, 80)}..." incidents=${transcript.incidents.length} alerts=${alertsCreated}`
+  );
+}
+
+// ── Process live audio chunk through Gemini ──
+
+async function processChunk(chunk: AudioChunk) {
+  try {
+    const transcript = await transcribeScanner(chunk.base64, chunk.mimeType);
+    transcript.timestamp = chunk.timestamp;
+
+    // Skip empty/noise-only
+    if (!transcript.text && transcript.incidents.length === 0) {
+      console.log("[Scanner] No speech detected in chunk");
+      return;
+    }
+
+    await processTranscript(transcript);
+  } catch (e: any) {
+    if (e.message?.includes("429") || e.message?.includes("quota")) {
+      console.warn("[Scanner] Gemini rate limited, will retry next chunk");
+    } else {
+      console.error("[Scanner] Error processing chunk:", e.message || e);
+    }
   }
 }
 
+async function drainQueue() {
+  if (isProcessing) return;
+  isProcessing = true;
+
+  while (chunkQueue.length > 0) {
+    const chunk = chunkQueue.shift()!;
+    await processChunk(chunk);
+  }
+
+  isProcessing = false;
+}
+
+function enqueueChunk(chunk: AudioChunk) {
+  if (chunkQueue.length >= 5) {
+    chunkQueue.shift();
+    console.log("[Scanner] Queue full, dropping oldest chunk");
+  }
+  chunkQueue.push(chunk);
+  drainQueue();
+}
+
+// ── Public API ──
+
 export function startScannerSimulation() {
-  if (scannerInterval) return;
-  store.feedStatus.scanner = "replay";
+  if (scannerStopFns.length > 0) return;
 
-  scannerInterval = setInterval(() => {
-    const entry = SIMULATED_TRANSCRIPTS[simIndex % SIMULATED_TRANSCRIPTS.length];
-    simIndex++;
-    processTranscript(entry.text, entry.incidents);
-  }, 20000); // Every 20 seconds
+  const feedNameMap = new Map<string, string>();
+  for (const [, info] of Object.entries(SF_FEEDS)) {
+    feedNameMap.set(info.id, info.name);
+  }
 
-  // Fire first one immediately
-  const first = SIMULATED_TRANSCRIPTS[0];
-  simIndex = 1;
-  processTranscript(first.text, first.incidents);
+  store.feedStatus.scanner = "live";
+
+  if (process.env.GEMINI_API_KEY) {
+    console.log(`[Scanner] Starting live scanner with ${FEED_IDS.length} feed(s): ${FEED_IDS.map(id => feedNameMap.get(id) || id).join(", ")}`);
+    console.log(`[Scanner] Chunk duration: ${CHUNK_SECS}s`);
+
+    for (const feedId of FEED_IDS) {
+      const feedName = feedNameMap.get(feedId) || `Feed ${feedId}`;
+      const { stop } = startAudioStream(
+        feedId,
+        CHUNK_SECS,
+        (chunk) => {
+          console.log(`[Scanner] Got ${chunk.durationSecs}s chunk from ${feedName}`);
+          enqueueChunk(chunk);
+        },
+        (err) => {
+          console.error(`[Scanner] Stream error (${feedName}):`, err);
+        }
+      );
+      scannerStopFns.push(stop);
+    }
+  } else {
+    console.log("[Scanner] No GEMINI_API_KEY — scanner requires API key for transcription");
+    store.feedStatus.scanner = "offline";
+  }
 }
 
 export function stopScanner() {
-  if (scannerInterval) {
-    clearInterval(scannerInterval);
-    scannerInterval = null;
-  }
+  for (const stop of scannerStopFns) stop();
+  scannerStopFns = [];
   store.feedStatus.scanner = "offline";
 }

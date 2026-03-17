@@ -18,35 +18,47 @@ const PRESETS = [
 
 const SPEEDS = [1, 4, 16];
 
+function formatTime(d: Date): string {
+  return d.toLocaleTimeString("en-US", { hour12: false, hour: "2-digit", minute: "2-digit", second: "2-digit" });
+}
+
 export default function TimeScrubber({ onModeChange }: TimeScrubberProps) {
   const [activePreset, setActivePreset] = useState(2); // "NOW"
   const [playing, setPlaying] = useState(false);
   const [speedIdx, setSpeedIdx] = useState(0);
-  const [currentTime, setCurrentTime] = useState(new Date());
-  const [latencyMs, setLatencyMs] = useState(42);
+  const [timeStr, setTimeStr] = useState("");
+  const [latencyMs, setLatencyMs] = useState(0);
+  const [mounted, setMounted] = useState(false);
 
   useEffect(() => {
+    setMounted(true);
+    setTimeStr(formatTime(new Date()));
+    setLatencyMs(Math.floor(30 + Math.random() * 40));
+  }, []);
+
+  useEffect(() => {
+    if (!mounted) return;
     const iv = setInterval(() => {
       if (activePreset === 2) {
-        setCurrentTime(new Date());
+        setTimeStr(formatTime(new Date()));
       }
       setLatencyMs(Math.floor(30 + Math.random() * 40));
     }, 1000);
     return () => clearInterval(iv);
-  }, [activePreset]);
+  }, [activePreset, mounted]);
 
   const handlePreset = useCallback((idx: number) => {
     setActivePreset(idx);
     const offset = PRESETS[idx].offset;
     if (offset === 0) {
-      setCurrentTime(new Date());
+      setTimeStr(formatTime(new Date()));
       setPlaying(false);
       onModeChange?.("live");
     } else if (offset > 0) {
-      setCurrentTime(new Date(Date.now() + offset * 60 * 1000));
+      setTimeStr(formatTime(new Date(Date.now() + offset * 60 * 1000)));
       onModeChange?.("forecast");
     } else {
-      setCurrentTime(new Date(Date.now() + offset * 60 * 1000));
+      setTimeStr(formatTime(new Date(Date.now() + offset * 60 * 1000)));
       onModeChange?.("history");
     }
   }, [onModeChange]);
@@ -57,10 +69,6 @@ export default function TimeScrubber({ onModeChange }: TimeScrubberProps) {
 
   const isLive = activePreset === 2;
   const isForecast = PRESETS[activePreset]?.offset > 0;
-
-  const formatTime = (d: Date) => {
-    return d.toLocaleTimeString("en-US", { hour12: false, hour: "2-digit", minute: "2-digit", second: "2-digit" });
-  };
 
   return (
     <div className="flex items-center gap-3 px-4 py-1.5 bg-black/40 border-b border-white/[0.06]">
@@ -131,7 +139,7 @@ export default function TimeScrubber({ onModeChange }: TimeScrubberProps) {
       {/* Current time display */}
       <div className="flex items-center gap-2">
         <span className="text-[10px] font-mono text-white/50 tabular-nums">
-          {formatTime(currentTime)}
+          {timeStr || "--:--:--"}
         </span>
         {isLive && (
           <span className="text-[8px] font-mono text-white/20 tabular-nums">

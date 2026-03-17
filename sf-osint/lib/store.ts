@@ -1,9 +1,18 @@
-import { Hypothesis, CameraInfo, RoadSegment, ScannerTranscript, FeedStatus } from "./types";
+import { Hypothesis, CameraInfo, RoadSegment, ScannerTranscript, FeedStatus, Bolo } from "./types";
+
+export interface FeatureFlags {
+  scanner: boolean;
+  cameras: boolean;
+  feed511: boolean;
+  feedDataSF: boolean;
+  narration: boolean;
+}
 
 class Store {
   hypotheses: Map<string, Hypothesis> = new Map();
   cameras: Map<string, CameraInfo> = new Map();
   roads: Map<string, RoadSegment> = new Map();
+  bolos: Map<string, Bolo> = new Map();
   transcripts: ScannerTranscript[] = [];
   feedStatus: FeedStatus = {
     cameras: { active: 0, total: 0 },
@@ -11,11 +20,22 @@ class Store {
     scanner: "offline",
     activeHypotheses: 0,
   };
+  features: FeatureFlags = {
+    scanner: false,
+    cameras: false,
+    feed511: false,
+    feedDataSF: false,
+    narration: false,
+  };
 
   getActiveHypotheses(): Hypothesis[] {
     return Array.from(this.hypotheses.values())
       .filter((h) => h.state !== "cleared")
-      .sort((a, b) => b.confidence - a.confidence);
+      .sort((a, b) => new Date(b.detectedAt).getTime() - new Date(a.detectedAt).getTime());
+  }
+
+  getActiveBolos(): Bolo[] {
+    return Array.from(this.bolos.values()).filter((b) => b.status !== "cleared");
   }
 
   getRecentTranscripts(limit = 20): ScannerTranscript[] {
@@ -31,5 +51,9 @@ class Store {
   }
 }
 
-// Singleton
-export const store = new Store();
+// Singleton — persist across Next.js hot reloads
+const globalForStore = globalThis as unknown as { __sfStore?: Store };
+if (!globalForStore.__sfStore) {
+  globalForStore.__sfStore = new Store();
+}
+export const store = globalForStore.__sfStore;
